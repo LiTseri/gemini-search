@@ -22,8 +22,9 @@
  */
 
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
-import type { GoogleGenAI } from '@google/genai';
+import type { GoogleGenAI, UploadToFileSearchStoreOperation } from '@google/genai';
 import type {
   IGeminiBackend,
   Page,
@@ -90,6 +91,46 @@ function guessMime(filePath: string): string | undefined {
     '.webm': 'video/webm',
   };
   return map[ext];
+}
+
+/**
+ * True if every character in `s` fits in a Latin-1 (ByteString) HTTP-header value.
+ * The `@google/genai` upload path serializes the file's basename into an HTTP header,
+ * and headers only accept code points ≤ 255 — a non-Latin-1 basename (e.g. Greek)
+ * throws `Cannot convert argument to a ByteString ...` before the request is sent.
+ */
+function isLatin1(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) > 255) return false;
+  }
+  return true;
+}
+
+/**
+ * Stage a file for upload so its basename is safe for the SDK's HTTP-header
+ * serialization. When the basename is already Latin-1, the original path is used
+ * verbatim (no copy). Otherwise the file is copied to an ASCII-named path inside a
+ * fresh temp dir and that path is returned, along with a best-effort `cleanup` thunk
+ * that removes the staged copy. The original file on disk is never modified.
+ */
+function stageForUpload(filePath: string): { uploadPath: string; cleanup?: () => void } {
+  const base = path.basename(filePath);
+  if (isLatin1(base)) return { uploadPath: filePath };
+  const ext = path.extname(base);
+  const safeExt = isLatin1(ext) ? ext : '';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-nav-upload-'));
+  const uploadPath = path.join(dir, `upload${safeExt}`);
+  fs.copyFileSync(filePath, uploadPath);
+  return {
+    uploadPath,
+    cleanup: () => {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        /* best-effort cleanup — a leftover temp file is harmless */
+      }
+    },
+  };
 }
 
 /** Extract an HTTP-ish status code from a thrown SDK/API error, if any. */
@@ -325,14 +366,28 @@ export class GenAiBackend implements IGeminiBackend {
       throw new UnsupportedMimeTypeError(mime, `File: ${filePath}`);
     }
 
-    // Start the long-running upload operation.
-    let operation = await this.withRetry(() =>
-      this.ai.fileSearchStores.uploadToFileSearchStore({
-        file: filePath,
-        fileSearchStoreName: storeApiName,
-        config: { displayName: opts?.displayName, mimeType: mime },
-      }),
-    );
+    // The SDK serializes the file's basename into an HTTP header (Latin-1 only). For a
+    // non-Latin-1 basename (e.g. Greek), stage an ASCII-named copy and default the
+    // displayName to the ORIGINAL basename so the store still shows the real name
+    // (displayName travels in the JSON body, which is UTF-8 safe).
+    const staged = stageForUpload(filePath);
+    const displayName =
+      opts?.displayName ?? (staged.cleanup ? path.basename(filePath) : undefined);
+
+    // Start the long-running upload operation. The file bytes are read during this
+    // call, so the staged copy can be cleaned up as soon as it returns.
+    let operation: UploadToFileSearchStoreOperation;
+    try {
+      operation = await this.withRetry(() =>
+        this.ai.fileSearchStores.uploadToFileSearchStore({
+          file: staged.uploadPath,
+          fileSearchStoreName: storeApiName,
+          config: { displayName, mimeType: mime },
+        }),
+      );
+    } finally {
+      staged.cleanup?.();
+    }
 
     // Poll until done.
     let attempts = 0;
